@@ -306,15 +306,11 @@ namespace OtimizadorWin11
                             catch { }
                         }
                     }
-                    // Set startup type to Disabled (4) via Registry
-                    using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + svcName, true))
-                    {
-                        if (key != null)
-                        {
-                            key.SetValue("Start", 4, RegistryValueKind.DWord);
-                            count++;
-                        }
-                    }
+                    // Set startup type to Disabled (4) via Registry + sc.exe
+                    bool regOk = SetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Services\" + svcName, "Start", 4, log, true);
+                    RunCmd("sc.exe", "stop \"" + svcName + "\"", log, 5000);
+                    RunCmd("sc.exe", "config \"" + svcName + "\" start= disabled", log, 5000);
+                    if (regOk) count++;
                 }
                 catch { }
             }
@@ -337,9 +333,24 @@ namespace OtimizadorWin11
         }
         #endregion
 
+        public static void GetSvcHostHexForRam(double totalRamGb, out int kbValue, out string hexLabel, out string ramLabel)
+        {
+            if (totalRamGb >= 56) { kbValue = 0x4000000; hexLabel = "0x4000000"; ramLabel = "64 GB"; }
+            else if (totalRamGb >= 28) { kbValue = 0x2000000; hexLabel = "0x2000000"; ramLabel = "32 GB"; }
+            else if (totalRamGb >= 20) { kbValue = 0x1800000; hexLabel = "0x1800000"; ramLabel = "24 GB"; }
+            else if (totalRamGb >= 14) { kbValue = 0x1000000; hexLabel = "0x1000000"; ramLabel = "16 GB"; }
+            else if (totalRamGb >= 10) { kbValue = 0xc00000;  hexLabel = "0xc00000";  ramLabel = "12 GB"; }
+            else if (totalRamGb >= 7)  { kbValue = 0x800000;  hexLabel = "0x800000";  ramLabel = "8 GB"; }
+            else if (totalRamGb >= 5)  { kbValue = 0x600000;  hexLabel = "0x600000";  ramLabel = "6 GB"; }
+            else                       { kbValue = 0x400000;  hexLabel = "0x400000";  ramLabel = "4 GB"; }
+        }
+
         public static List<OptimizationItem> BuildAllTweaks()
         {
             var list = new List<OptimizationItem>();
+            var initialSnap = SystemInfo.CaptureLiveCounters();
+            int svcKb; string svcHex; string svcRam;
+            GetSvcHostHexForRam(initialSnap.TotalRamGB, out svcKb, out svcHex, out svcRam);
 
             // ==================== 1. PROCESSOS & RAM ====================
             list.Add(new OptimizationItem
@@ -347,61 +358,21 @@ namespace OtimizadorWin11
                 Id = "svchost_group",
                 Category = TweakCategory.ProcessesAndRam,
                 Title = "Agrupar processos svchost.exe (SvcHostSplitThresholdInKB)",
-                Description = "O QUE FAZ: Agrupa servicos svchost.exe para a RAM total do PC (reduz ~40-60 processos). O QUE PARA: Nada para de funcionar; apenas reduz o isolamento individual de cada servico.",
+                Description = string.Format("O QUE FAZ: Altera SvcHostSplitThresholdInKB em HKLM\\SYSTEM\\CurrentControlSet\\Control para {0} (RAM detectada: {1:0.0} GB -> Faixa {2}). O QUE PARA: Nada; apenas agrupa servicos (Padrao: 0x380000).", svcHex, initialSnap.TotalRamGB, svcRam),
                 IsRecommended = true,
                 IsSelected = true,
-                IsApplied = () => GetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", 0) > 4194304,
+                IsApplied = () => GetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", 0) > 0x380000,
                 Revert = (log) =>
                 {
-                    SetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", 3670016, log);
-                    log("OK", "SvcHostSplitThresholdInKB restaurado para padrao (3670016 KB). Reinicie o PC.");
+                    SetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", 0x380000, log);
+                    log("OK", "SvcHostSplitThresholdInKB restaurado para padrao (0x380000). Reinicie o PC.");
                 },
                 Execute = (log, snap) =>
                 {
-                    int targetKb = snap.TotalRamKB > 4194304 ? (int)Math.Min(snap.TotalRamKB, 134217728UL) : 33554432;
-                    bool written = false;
-                    try
-                    {
-                        using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", true))
-                        {
-                            key.SetValue("SvcHostSplitThresholdInKB", targetKb, RegistryValueKind.DWord);
-                            written = true;
-                        }
-                    }
-                    catch
-                    {
-                        // Try taking ownership of the key with SeTakeOwnershipPrivilege
-                        try
-                        {
-                            EnablePrivilege("SeTakeOwnershipPrivilege");
-                            EnablePrivilege("SeRestorePrivilege");
-                            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                            using (var keyOwner = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryRights.TakeOwnership))
-                            {
-                                var sec = keyOwner.GetAccessControl();
-                                sec.SetOwner(admins);
-                                keyOwner.SetAccessControl(sec);
-                            }
-                            using (var keyPerm = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryRights.ChangePermissions))
-                            {
-                                var sec = keyPerm.GetAccessControl();
-                                sec.AddAccessRule(new RegistryAccessRule(admins, RegistryRights.FullControl, AccessControlType.Allow));
-                                keyPerm.SetAccessControl(sec);
-                            }
-                            using (var keyWrite = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", true))
-                            {
-                                keyWrite.SetValue("SvcHostSplitThresholdInKB", targetKb, RegistryValueKind.DWord);
-                                written = true;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            log("AVISO", "Chave SvcHost protegida pelo TrustedInstaller: " + ex.Message);
-                        }
-                    }
-
-                    if (written)
-                        log("OK", string.Format("SvcHostSplitThresholdInKB definido para {0} KB (efeito apos reiniciar).", targetKb));
+                    int targetKb; string hexStr; string ramStr;
+                    GetSvcHostHexForRam(snap.TotalRamGB, out targetKb, out hexStr, out ramStr);
+                    if (SetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", targetKb, log))
+                        log("OK", string.Format("SvcHostSplitThresholdInKB definido para {0} ({1} | {2}). Reinicie o PC.", hexStr, ramStr, targetKb));
                 }
             });
 
@@ -514,12 +485,131 @@ namespace OtimizadorWin11
                 Id = "svc_wsearch",
                 Category = TweakCategory.ProcessesAndRam,
                 Title = "Desativar Indexacao do Windows Search (WSearch)",
-                Description = "O QUE FAZ: Desativa a indexacao continua de arquivos em disco/RAM. O QUE PARA: A busca por conteudo dentro de arquivos fica mais lenta e a pesquisa do Iniciar nao indexa pastas novas.",
+                Description = "O QUE FAZ: Para e desativa o servico WSearch. O QUE PARA: A busca por conteudo dentro de arquivos fica mais lenta e a pesquisa do Iniciar nao indexa pastas novas.",
                 IsRecommended = false,
                 IsSelected = false,
                 IsApplied = () => IsServiceDisabled("WSearch"),
                 Revert = (log) => EnableServices(new[] { "WSearch" }, 2, log),
                 Execute = (log, snap) => DisableServices(new[] { "WSearch" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_tapisrv",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Servico de Telefonia (TapiSrv)",
+                Description = "O QUE FAZ: Para e desativa o servico TapiSrv. O QUE PARA: Suporte a modems telefonicos e discagem legada (nao afeta internet fibra/cabo/Wi-Fi).",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("TapiSrv"),
+                Revert = (log) => EnableServices(new[] { "TapiSrv" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "TapiSrv" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_rdp",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Area de Trabalho Remota (TermService / UmRdpService)",
+                Description = "O QUE FAZ: Para e desativa TermService e UmRdpService. O QUE PARA: Outros PCs nao conseguem conectar neste computador via Area de Trabalho Remota (RDP).",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("TermService"),
+                Revert = (log) => EnableServices(new[] { "TermService", "UmRdpService" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "TermService", "UmRdpService" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_wersvc",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Relatorio de Erros do Windows (WerSvc)",
+                Description = "O QUE FAZ: Para e desativa o servico WerSvc. O QUE PARA: O Windows para de gerar e enviar relatorios de travamentos para a Microsoft.",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("WerSvc"),
+                Revert = (log) => EnableServices(new[] { "WerSvc" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "WerSvc" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_remotereg",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Registro Remoto (RemoteRegistry)",
+                Description = "O QUE FAZ: Para e desativa RemoteRegistry. O QUE PARA: Bloqueia acesso remoto ao Registro por outros computadores na rede (mais seguranca).",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("RemoteRegistry"),
+                Revert = (log) => EnableServices(new[] { "RemoteRegistry" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "RemoteRegistry" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_biometria",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Servico de Biometria do Windows (WbioSrvc)",
+                Description = "O QUE FAZ: Para e desativa WbioSrvc. O QUE PARA: Leitor de impressao digital e reconhecimento facial do Windows Hello param de funcionar.",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("WbioSrvc"),
+                Revert = (log) => EnableServices(new[] { "WbioSrvc" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "WbioSrvc" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_sens",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Notificacao de Evento do Sistema (SENS)",
+                Description = "O QUE FAZ: Para e desativa o servico SENS. O QUE PARA: Notificacoes de logon/rede para aplicativos assinantes param; use apenas se souber o que esta fazendo.",
+                IsRecommended = false,
+                IsExtreme = true,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("SENS"),
+                Revert = (log) => EnableServices(new[] { "SENS" }, 2, log),
+                Execute = (log, snap) => DisableServices(new[] { "SENS" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_bitlocker",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Criptografia de Unidade de Disco BitLocker (BDESVC)",
+                Description = "O QUE FAZ: Para e desativa BDESVC. O QUE PARA: Gerenciamento/desbloqueio automatico do BitLocker para de funcionar (nao marque se usa discos criptografados com BitLocker).",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("BDESVC"),
+                Revert = (log) => EnableServices(new[] { "BDESVC" }, 3, log),
+                Execute = (log, snap) => DisableServices(new[] { "BDESVC" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_office_c2r",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Microsoft Office Click-to-Run Service (ClickToRunSvc)",
+                Description = "O QUE FAZ: Para e desativa ClickToRunSvc. O QUE PARA: Atualizacoes e execucao do Microsoft Office Click-to-Run param ate reativar o servico.",
+                IsRecommended = false,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("ClickToRunSvc"),
+                Revert = (log) => EnableServices(new[] { "ClickToRunSvc" }, 2, log),
+                Execute = (log, snap) => DisableServices(new[] { "ClickToRunSvc" }, log)
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "svc_eventlog",
+                Category = TweakCategory.ProcessesAndRam,
+                Title = "Desativar Log de Eventos do Windows (EventLog)",
+                Description = "O QUE FAZ: Para e desativa o servico EventLog. O QUE PARA: O Visualizador de Eventos e logs de auditoria/diagnostico param completamente de registrar eventos.",
+                IsRecommended = false,
+                IsExtreme = true,
+                IsSelected = false,
+                IsApplied = () => IsServiceDisabled("EventLog"),
+                Revert = (log) => EnableServices(new[] { "EventLog" }, 2, log),
+                Execute = (log, snap) => DisableServices(new[] { "EventLog" }, log)
             });
 
             // ==================== 2. PRIVACIDADE & SISTEMA ====================
@@ -844,10 +934,66 @@ if ($out -match '([0-9a-fA-F\-]{36})') {
 
             list.Add(new OptimizationItem
             {
+                Id = "gpu_gamemode",
+                Category = TweakCategory.PowerAndGpu,
+                Title = "Ativar Modo de Jogo do Windows (Game Mode)",
+                Description = "O QUE FAZ: Mantem o Modo de Jogo sempre ativo (AllowAutoGameMode / AutoGameModeEnabled = 1). O QUE PARA: Nada; prioriza FPS e estabilidade em jogos.",
+                IsRecommended = true,
+                IsSelected = true,
+                IsApplied = () => GetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 0) == 1,
+                Revert = (log) =>
+                {
+                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 0, log);
+                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 0, log);
+                    log("OK", "Modo de Jogo do Windows desativado.");
+                },
+                Execute = (log, snap) =>
+                {
+                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, log);
+                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, log);
+                    log("OK", "Modo de Jogo do Windows ativado.");
+                }
+            });
+
+            list.Add(new OptimizationItem
+            {
+                Id = "gpu_windowed_opt",
+                Category = TweakCategory.PowerAndGpu,
+                Title = "Otimizacoes para Jogos em Janela (Sistema > Tela > Elementos Graficos)",
+                Description = "O QUE FAZ: Ativa SwapEffectUpgradeEnable=1 em DirectX\\UserGpuPreferences. O QUE PARA: Nada; reduz input lag e ativa Auto HDR/VRR em jogos modo janela/sem borda.",
+                IsRecommended = true,
+                IsSelected = true,
+                IsApplied = () =>
+                {
+                    try
+                    {
+                        using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
+                        {
+                            if (k == null) return false;
+                            string v = (k.GetValue("DirectXUserGlobalSettings") ?? "").ToString();
+                            return v.IndexOf("SwapEffectUpgradeEnable=1", StringComparison.OrdinalIgnoreCase) >= 0;
+                        }
+                    }
+                    catch { return false; }
+                },
+                Revert = (log) =>
+                {
+                    SetString(Registry.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "SwapEffectUpgradeEnable=0;", log);
+                    log("OK", "Otimizacoes para Jogos em Janela desativadas.");
+                },
+                Execute = (log, snap) =>
+                {
+                    SetString(Registry.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "SwapEffectUpgradeEnable=1;", log);
+                    log("OK", "Otimizacoes para Jogos em Janela ativadas.");
+                }
+            });
+
+            list.Add(new OptimizationItem
+            {
                 Id = "gpu_gamemode_hags",
                 Category = TweakCategory.PowerAndGpu,
-                Title = "Ativar Modo de Jogo e Agendamento de GPU por Hardware (HAGS)",
-                Description = "Otimiza priorizacao de threads de jogos e latencia de renderizacao para GPUs AMD, NVIDIA e Intel.",
+                Title = "Ativar Agendamento de GPU por Hardware (HAGS)",
+                Description = "O QUE FAZ: Ativa HwSchMode = 2 para GPUs AMD, NVIDIA e Intel. O QUE PARA: Nada; reduz latencia de renderizacao (efeito apos reiniciar).",
                 IsRecommended = true,
                 IsSelected = true,
                 IsApplied = () => GetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 1) == 2,
@@ -858,10 +1004,8 @@ if ($out -match '([0-9a-fA-F\-]{36})') {
                 },
                 Execute = (log, snap) =>
                 {
-                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, log);
-                    SetDword(Registry.CurrentUser, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, log);
                     SetDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2, log);
-                    log("OK", "Modo de Jogo e HAGS ativados.");
+                    log("OK", "HAGS ativado (reinicie o PC).");
                 }
             });
 
